@@ -1,63 +1,49 @@
-/**
- * Declarative deprecation policies.
- *
- * A policy describes a single deprecated route (or group of routes) along with
- * its lifecycle dates, a replacement link and optional migration notes.
- */
+import { parseDate, type DateInput } from './time';
 
-export type HttpMethod =
-  | 'GET'
-  | 'POST'
-  | 'PUT'
-  | 'PATCH'
-  | 'DELETE'
-  | 'HEAD'
-  | 'OPTIONS';
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
 
-export type DateInput = Date | string | number;
-
-export interface RouteMatcher {
-  /** HTTP method(s) to match. Omit to match any method. */
-  method?: HttpMethod | HttpMethod[];
-  /**
-   * Path pattern. Strings support `:param` segments and a trailing `*`
-   * wildcard (e.g. `/v1/users/:id`, `/v1/*`). RegExps are used as-is.
-   */
-  path: string | RegExp;
-  /** Optional API version identifier this policy applies to. */
-  version?: string;
+export interface DeprecationLink {
+  href: string;
+  rel?: string;
+  type?: string;
+  title?: string;
 }
 
-export interface DeprecationPolicyInput {
-  /** Stable identifier used for tracking and reporting. */
-  id: string;
-  match: RouteMatcher;
-  /** When the endpoint was (or will be) marked deprecated. */
-  deprecatedAt: DateInput;
-  /** When the endpoint will stop working. */
-  sunsetAt?: DateInput;
-  /** URL of the replacement endpoint or successor version. */
-  replacement?: string;
-  /** URL of human-readable deprecation documentation. */
-  documentation?: string;
-  /** Free-form migration notes, surfaced in reports and hooks. */
-  migrationNotes?: string;
-  /** Arbitrary metadata attached to the policy. */
-  meta?: Record<string, unknown>;
-}
-
+/** User-facing, declarative policy configuration. */
 export interface DeprecationPolicy {
+  /** Stable identifier used for tracking and reporting. Derived from route if omitted. */
+  id?: string;
+  /** Express-style path ("/v1/users/:id", "/v1/*") or a RegExp. */
+  route: string | RegExp;
+  /** Restrict the policy to specific methods. Defaults to all methods. */
+  methods?: readonly HttpMethod[];
+  /** Optional API version label this policy belongs to. */
+  version?: string;
+  /** When the endpoint was (or will be) deprecated. `true` means deprecated with no known date. */
+  deprecatedAt?: DateInput | true;
+  /** When the endpoint will stop functioning. */
+  sunsetAt?: DateInput;
+  /** Successor endpoint, emitted as a `successor-version` link. */
+  replacement?: string | DeprecationLink;
+  /** Human-readable migration guide, emitted as a `deprecation` link. */
+  documentation?: string;
+  /** Additional links to emit in the Link header. */
+  links?: readonly DeprecationLink[];
+  /** Free-form migration notes surfaced in reports and hooks. */
+  migrationNotes?: string;
+}
+
+/** Internal, pre-computed representation used on the hot path. */
+export interface NormalizedPolicy {
   readonly id: string;
+  readonly route: string | RegExp;
   readonly methods: ReadonlySet<HttpMethod> | null;
-  readonly pattern: RegExp;
-  readonly rawPath: string | RegExp;
   readonly version?: string;
-  readonly deprecatedAt: Date;
-  readonly sunsetAt?: Date;
-  readonly replacement?: string;
-  readonly documentation?: string;
+  readonly deprecatedAt: Date | true | null;
+  readonly sunsetAt: Date | null;
+  readonly links: readonly DeprecationLink[];
   readonly migrationNotes?: string;
-  readonly meta: Readonly<Record<string, unknown>>;
+  readonly matches: (method: string, path: string) => boolean;
 }
 
 export class PolicyValidationError extends Error {
@@ -65,171 +51,122 @@ export class PolicyValidationError extends Error {
     public readonly policyId: string,
     message: string,
   ) {
-    super(`[policy:${policyId}] ${message}`);
+    super(`Invalid deprecation policy "${policyId}": ${message}`);
     this.name = 'PolicyValidationError';
   }
 }
 
-export function toDate(input: DateInput, policyId: string, field: string): Date {
-  const date = input instanceof Date ? new Date(input.getTime()) : new Date(input);
-  if (Number.isNaN(date.getTime())) {
-    throw new PolicyValidationError(policyId, `invalid date for "${field}": ${String(input)}`);
-  }
-  return date;
+function escapeRegExp(input: string): string {
+  return input.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
-}
+/** Compile an Express-style route pattern into an anchored RegExp. */
+export function compileRoute(route: string | RegExp): RegExp {
+  if (route instanceof RegExp) return route;
 
-/**
- * Compile a path pattern into an anchored RegExp.
- */
-export function compilePath(path: string | RegExp): RegExp {
-  if (path instanceof RegExp) return path;
+  const normalized = route.length > 1 ? route.replace(/\/+$/, '') : route;
+  const source = normalized
+    .split('/')
+    .map((segment) => {
+      if (segment === '*') return '.*';
+      if (segment.startsWith(':')) return '[^/]+';
+      return escapeRegExp(segment);
+    })
+    .join('/');
 
-  let normalized = path.trim();
-  if (!normalized.startsWith('/')) normalized = `/${normalized}`;
-  if (normalized.length > 1 && normalized.endsWith('/')) normalized = normalized.slice(0, -1);
-
-  const segments = normalized.split('/').slice(1);
-  let source = '';
-  for (let i = 0; i < segments.length; i++) {
-    const segment = segments[i]!;
-    const isLast = i === segments.length - 1;
-    if (segment === '*' && isLast) {
-      source += '(?:/.*)?';
-      continue;
-    }
-    if (segment.startsWith(':')) {
-      source += '/[^/]+';
-      continue;
-    }
-    source += `/${escapeRegExp(segment).replace(/\*/g, '[^/]*')}`;
-  }
-
-  if (source === '') source = '/';
   return new RegExp(`^${source}/?$`);
 }
 
-function isValidUrl(value: string): boolean {
-  if (value.startsWith('/')) return true;
-  try {
-    new URL(value);
-    return true;
-  } catch {
-    return false;
-  }
+function toLink(value: string | DeprecationLink, rel: string): DeprecationLink {
+  return typeof value === 'string' ? { href: value, rel } : { rel, ...value };
 }
 
 /**
- * Validate and normalize a policy definition.
+ * Validate and pre-compute a policy so request handling never has to
+ * re-parse dates or re-compile route patterns.
  */
-export function definePolicy(input: DeprecationPolicyInput): DeprecationPolicy {
-  const { id } = input;
-  if (!id || typeof id !== 'string') {
-    throw new PolicyValidationError(String(id), 'policy id must be a non-empty string');
+export function normalizePolicy(policy: DeprecationPolicy): NormalizedPolicy {
+  const id = policy.id ?? (typeof policy.route === 'string' ? policy.route : policy.route.source);
+
+  const deprecatedAt =
+    policy.deprecatedAt === undefined
+      ? null
+      : policy.deprecatedAt === true
+        ? true
+        : parseDate(policy.deprecatedAt, `${id}.deprecatedAt`);
+
+  const sunsetAt = policy.sunsetAt === undefined ? null : parseDate(policy.sunsetAt, `${id}.sunsetAt`);
+
+  if (deprecatedAt === null && sunsetAt === null) {
+    throw new PolicyValidationError(id, 'at least one of "deprecatedAt" or "sunsetAt" is required');
   }
 
-  const deprecatedAt = toDate(input.deprecatedAt, id, 'deprecatedAt');
-  const sunsetAt = input.sunsetAt !== undefined ? toDate(input.sunsetAt, id, 'sunsetAt') : undefined;
-
-  if (sunsetAt && sunsetAt.getTime() < deprecatedAt.getTime()) {
-    throw new PolicyValidationError(id, 'sunsetAt must not be earlier than deprecatedAt');
+  if (deprecatedAt instanceof Date && sunsetAt && sunsetAt.getTime() < deprecatedAt.getTime()) {
+    throw new PolicyValidationError(id, '"sunsetAt" must not be earlier than "deprecatedAt"');
   }
 
-  for (const field of ['replacement', 'documentation'] as const) {
-    const value = input[field];
-    if (value !== undefined && !isValidUrl(value)) {
-      throw new PolicyValidationError(id, `"${field}" must be an absolute URL or absolute path`);
-    }
-  }
+  const links: DeprecationLink[] = [];
+  if (policy.replacement) links.push(toLink(policy.replacement, 'successor-version'));
+  if (policy.documentation) links.push(toLink(policy.documentation, 'deprecation'));
+  if (policy.links) links.push(...policy.links.map((link) => ({ rel: 'related', ...link })));
 
-  const methods = input.match.method
-    ? new Set(
-        (Array.isArray(input.match.method) ? input.match.method : [input.match.method]).map(
-          (m) => m.toUpperCase() as HttpMethod,
-        ),
-      )
+  const methods = policy.methods?.length
+    ? new Set<HttpMethod>(policy.methods.map((m) => m.toUpperCase() as HttpMethod))
     : null;
+  const pattern = compileRoute(policy.route);
 
   return Object.freeze({
     id,
+    route: policy.route,
     methods,
-    pattern: compilePath(input.match.path),
-    rawPath: input.match.path,
-    version: input.match.version,
+    version: policy.version,
     deprecatedAt,
     sunsetAt,
-    replacement: input.replacement,
-    documentation: input.documentation,
-    migrationNotes: input.migrationNotes,
-    meta: Object.freeze({ ...(input.meta ?? {}) }),
+    links: Object.freeze(links),
+    migrationNotes: policy.migrationNotes,
+    matches(method: string, path: string): boolean {
+      if (methods && !methods.has(method.toUpperCase() as HttpMethod)) return false;
+      return pattern.test(path);
+    },
   });
 }
 
-export interface MatchRequest {
-  method: string;
-  path: string;
-  version?: string;
+/** Identity-typed helper that validates a policy at definition time. */
+export function definePolicy<const P extends DeprecationPolicy>(policy: P): NormalizedPolicy {
+  return normalizePolicy(policy);
+}
+
+export interface PolicyRegistry {
+  readonly policies: readonly NormalizedPolicy[];
+  match(method: string, path: string): NormalizedPolicy | undefined;
+  get(id: string): NormalizedPolicy | undefined;
 }
 
 /**
- * Holds a set of policies and resolves which one applies to a request.
- * Policies are evaluated in registration order; the first match wins.
+ * Build a registry from raw or already-normalized policies.
+ * Policies are matched in declaration order; the first match wins.
  */
-export class PolicyRegistry {
-  private readonly policies: DeprecationPolicy[] = [];
-  private readonly ids = new Set<string>();
+export function createPolicyRegistry(
+  input: ReadonlyArray<DeprecationPolicy | NormalizedPolicy>,
+): PolicyRegistry {
+  const policies = input.map((p) => ('matches' in p ? p : normalizePolicy(p)));
+  const byId = new Map<string, NormalizedPolicy>();
 
-  constructor(inputs: Array<DeprecationPolicyInput | DeprecationPolicy> = []) {
-    for (const input of inputs) this.register(input);
-  }
-
-  register(input: DeprecationPolicyInput | DeprecationPolicy): DeprecationPolicy {
-    const policy = 'pattern' in input ? input : definePolicy(input);
-    if (this.ids.has(policy.id)) {
+  for (const policy of policies) {
+    if (byId.has(policy.id)) {
       throw new PolicyValidationError(policy.id, 'duplicate policy id');
     }
-    this.ids.add(policy.id);
-    this.policies.push(policy);
-    return policy;
+    byId.set(policy.id, policy);
   }
 
-  get(id: string): DeprecationPolicy | undefined {
-    return this.policies.find((p) => p.id === id);
-  }
-
-  list(): readonly DeprecationPolicy[] {
-    return this.policies;
-  }
-
-  match(req: MatchRequest): DeprecationPolicy | undefined {
-    const method = req.method.toUpperCase() as HttpMethod;
-    const path = req.path.split('?')[0] || '/';
-    for (const policy of this.policies) {
-      if (policy.methods && !policy.methods.has(method)) continue;
-      if (policy.version !== undefined && policy.version !== req.version) continue;
-      if (policy.pattern.test(path)) return policy;
-    }
-    return undefined;
-  }
-}
-
-/** Lifecycle phase of a policy at a given instant. */
-export type PolicyPhase = 'scheduled' | 'deprecated' | 'sunset';
-
-export function getPolicyPhase(policy: DeprecationPolicy, now: Date = new Date()): PolicyPhase {
-  const t = now.getTime();
-  if (policy.sunsetAt && t >= policy.sunsetAt.getTime()) return 'sunset';
-  if (t >= policy.deprecatedAt.getTime()) return 'deprecated';
-  return 'scheduled';
-}
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-/** Whole days remaining until sunset (negative once past). Undefined if no sunset. */
-export function daysUntilSunset(policy: DeprecationPolicy, now: Date = new Date()): number | undefined {
-  if (!policy.sunsetAt) return undefined;
-  return Math.ceil((policy.sunsetAt.getTime() - now.getTime()) / DAY_MS);
+  return {
+    policies,
+    match(method, path) {
+      const cleanPath = path.split('?')[0] ?? path;
+      return policies.find((policy) => policy.matches(method, cleanPath));
+    },
+    get(id) {
+      return byId.get(id);
+    },
+  };
 }
