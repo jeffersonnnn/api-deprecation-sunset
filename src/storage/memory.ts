@@ -1,76 +1,112 @@
-import type { UsageQuery, UsageRecord, UsageStore } from '../tracking';
+import {
+  applyUsageQuery,
+  cloneRecord,
+  usageKey,
+  type StorageAdapter,
+  type UsageEvent,
+  type UsageQuery,
+  type UsageRecord,
+} from './types';
 
-export interface MemoryStoreOptions {
+export interface MemoryStorageOptions {
   /**
-   * Maximum number of (route, consumer) pairs retained. When exceeded, the
-   * least recently seen entry is evicted. Defaults to 10_000.
+   * Maximum number of distinct (policy, consumer) pairs to retain.
+   * When exceeded, the least recently seen entry is evicted.
+   * Defaults to 10_000.
    */
   maxEntries?: number;
 }
 
-const SEP = '\u0000';
+const DEFAULT_MAX_ENTRIES = 10_000;
 
 /**
- * In-process usage store. Suitable for development, tests and single-instance
- * deployments. Data is lost on restart.
+ * Process-local storage adapter. Suitable for tests, single-instance
+ * deployments, and as a reference implementation of `StorageAdapter`.
  */
-export class MemoryUsageStore implements UsageStore {
+export class MemoryStorage implements StorageAdapter {
+  readonly name = 'memory';
+
   private readonly records = new Map<string, UsageRecord>();
   private readonly maxEntries: number;
 
-  constructor(options: MemoryStoreOptions = {}) {
-    this.maxEntries = options.maxEntries ?? 10_000;
-    if (!Number.isInteger(this.maxEntries) || this.maxEntries < 1) {
-      throw new RangeError(`maxEntries must be a positive integer, received ${this.maxEntries}`);
+  constructor(options: MemoryStorageOptions = {}) {
+    const max = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
+    if (!Number.isInteger(max) || max <= 0) {
+      throw new RangeError('maxEntries must be a positive integer');
     }
+    this.maxEntries = max;
   }
 
-  get size(): number {
-    return this.records.size;
-  }
-
-  async increment(routeId: string, consumerId: string, at: number): Promise<void> {
-    const key = routeId + SEP + consumerId;
+  async increment(event: UsageEvent): Promise<UsageRecord> {
+    const key = usageKey(event.policyId, event.consumerId);
     const existing = this.records.get(key);
+    const seenAt = new Date(event.timestamp.getTime());
+
+    let record: UsageRecord;
     if (existing) {
-      existing.count += 1;
-      existing.lastSeen = Math.max(existing.lastSeen, at);
-      existing.firstSeen = Math.min(existing.firstSeen, at);
-      // Re-insert so Map iteration order reflects recency.
+      // Re-insert so Map iteration order reflects recency for LRU eviction.
       this.records.delete(key);
-      this.records.set(key, existing);
-      return;
+      record = {
+        ...existing,
+        count: existing.count + 1,
+        lastSeen: seenAt > existing.lastSeen ? seenAt : existing.lastSeen,
+        lastMethod: event.method ?? existing.lastMethod,
+        lastPath: event.path ?? existing.lastPath,
+      };
+    } else {
+      record = {
+        policyId: event.policyId,
+        consumerId: event.consumerId,
+        count: 1,
+        firstSeen: seenAt,
+        lastSeen: seenAt,
+        lastMethod: event.method,
+        lastPath: event.path,
+      };
     }
 
-    if (this.records.size >= this.maxEntries) {
-      const oldest = this.records.keys().next();
-      if (!oldest.done) this.records.delete(oldest.value);
-    }
-
-    this.records.set(key, { routeId, consumerId, count: 1, firstSeen: at, lastSeen: at });
+    this.records.set(key, record);
+    this.evictIfNeeded();
+    return cloneRecord(record);
   }
 
-  async list(query: UsageQuery = {}): Promise<UsageRecord[]> {
-    const result: UsageRecord[] = [];
-    for (const record of this.records.values()) {
-      if (query.routeId !== undefined && record.routeId !== query.routeId) continue;
-      if (query.since !== undefined && record.lastSeen < query.since) continue;
-      result.push({ ...record });
-    }
-    return result;
+  async get(policyId: string, consumerId: string): Promise<UsageRecord | undefined> {
+    const record = this.records.get(usageKey(policyId, consumerId));
+    return record ? cloneRecord(record) : undefined;
   }
 
-  async reset(routeId?: string): Promise<void> {
-    if (routeId === undefined) {
+  async list(query?: UsageQuery): Promise<UsageRecord[]> {
+    return applyUsageQuery(this.records.values(), query);
+  }
+
+  async reset(policyId?: string): Promise<void> {
+    if (policyId === undefined) {
       this.records.clear();
       return;
     }
     for (const [key, record] of this.records) {
-      if (record.routeId === routeId) this.records.delete(key);
+      if (record.policyId === policyId) this.records.delete(key);
+    }
+  }
+
+  async close(): Promise<void> {
+    this.records.clear();
+  }
+
+  /** Number of tracked (policy, consumer) pairs. Mainly useful in tests. */
+  get size(): number {
+    return this.records.size;
+  }
+
+  private evictIfNeeded(): void {
+    while (this.records.size > this.maxEntries) {
+      const oldest = this.records.keys().next();
+      if (oldest.done) return;
+      this.records.delete(oldest.value);
     }
   }
 }
 
-export function createMemoryStore(options?: MemoryStoreOptions): MemoryUsageStore {
-  return new MemoryUsageStore(options);
+export function createMemoryStorage(options?: MemoryStorageOptions): MemoryStorage {
+  return new MemoryStorage(options);
 }
