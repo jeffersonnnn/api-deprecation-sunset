@@ -1,14 +1,4 @@
-import { type DateInput, compareDates, toDate, toHttpDate, toStructuredDate } from './time';
-
-export const HEADER_NAMES = {
-  deprecation: 'Deprecation',
-  sunset: 'Sunset',
-  link: 'Link',
-} as const;
-
-export type HeaderName = (typeof HEADER_NAMES)[keyof typeof HEADER_NAMES];
-
-export type DeprecationHeaders = Partial<Record<HeaderName, string>>;
+import { type DateInput, toHttpDate, toStructuredFieldDate } from './time';
 
 export interface LinkRelation {
   href: string;
@@ -17,33 +7,32 @@ export interface LinkRelation {
   title?: string;
 }
 
-export interface DeprecationHeaderInput {
-  /** When the endpoint was deprecated. `true` marks it deprecated without a date. */
-  deprecatedAt?: DateInput | true;
-  /** When the endpoint stops being served. */
-  sunset?: DateInput;
-  /** URL of the replacement endpoint or API version. */
+/**
+ * The subset of a deprecation policy needed to compute response headers.
+ * Kept structural so any policy shape exposing these fields is accepted.
+ */
+export interface HeaderPolicy {
+  /** When the endpoint was (or will be) deprecated. `true` means "already deprecated, date unknown". */
+  deprecatedAt?: DateInput | boolean;
+  /** When the endpoint stops working. */
+  sunsetAt?: DateInput;
+  /** URL of the replacement endpoint. */
   replacement?: string;
-  /** URL of migration documentation or the deprecation notice. */
+  /** URL of migration documentation. */
   documentation?: string;
-  /** Additional custom link relations. */
+  /** Additional link relations to advertise. */
   links?: LinkRelation[];
 }
 
-export interface HeaderBuildOptions {
-  /**
-   * - `structured`: RFC 9745 form (`@<unix-seconds>`), the default.
-   * - `http-date`: legacy draft form using an IMF-fixdate.
-   */
-  deprecationFormat?: 'structured' | 'http-date';
+export interface DeprecationHeaders {
+  Deprecation?: string;
+  Sunset?: string;
+  Link?: string;
 }
 
-function formatDeprecation(
-  value: DateInput | true,
-  format: NonNullable<HeaderBuildOptions['deprecationFormat']>,
-): string {
-  if (value === true) return format === 'structured' ? '?1' : 'true';
-  return format === 'structured' ? toStructuredDate(value) : toHttpDate(value);
+export interface BuildHeaderOptions {
+  /** Reference time used when `deprecatedAt` is `true`. Defaults to now. */
+  now?: Date;
 }
 
 function quote(value: string): string {
@@ -57,59 +46,95 @@ export function formatLink(link: LinkRelation): string {
   return parts.join('; ');
 }
 
-/** Collect all link relations implied by the input, in a stable order. */
-export function collectLinks(input: DeprecationHeaderInput): LinkRelation[] {
+/**
+ * Combine an existing `Link` header value with new link values without
+ * clobbering links set by upstream middleware. Duplicate entries are dropped.
+ */
+export function mergeLinkHeader(
+  existing: string | string[] | undefined,
+  additions: string[],
+): string | undefined {
+  const current = (Array.isArray(existing) ? existing : existing ? [existing] : [])
+    .flatMap((value) => value.split(/,(?=\s*<)/))
+    .map((value) => value.trim())
+    .filter(Boolean);
+
+  const seen = new Set(current);
+  for (const value of additions) {
+    if (!seen.has(value)) {
+      seen.add(value);
+      current.push(value);
+    }
+  }
+
+  return current.length > 0 ? current.join(', ') : undefined;
+}
+
+export function collectLinks(policy: HeaderPolicy): LinkRelation[] {
   const links: LinkRelation[] = [];
-  if (input.replacement) {
-    links.push({ href: input.replacement, rel: 'successor-version' });
+  if (policy.replacement) {
+    links.push({ href: policy.replacement, rel: 'successor-version' });
   }
-  if (input.documentation) {
-    links.push({ href: input.documentation, rel: 'deprecation', type: 'text/html' });
+  if (policy.documentation) {
+    // RFC 9745 section 3 defines rel="deprecation" for deprecation docs;
+    // RFC 8594 section 6 defines rel="sunset" for sunset information.
+    links.push({ href: policy.documentation, rel: 'deprecation', type: 'text/html' });
+    if (policy.sunsetAt !== undefined) {
+      links.push({ href: policy.documentation, rel: 'sunset', type: 'text/html' });
+    }
   }
-  if (input.links) links.push(...input.links);
+  if (policy.links) {
+    links.push(...policy.links);
+  }
   return links;
 }
 
 /**
- * Merge a new Link header value into an existing one, skipping entries that
- * are already present so repeated middleware passes stay idempotent.
+ * Compute the Deprecation, Sunset and Link headers for a policy.
+ *
+ * - `Deprecation` uses the RFC 9745 Structured Field Date form (`@<seconds>`).
+ *   Earlier versions emitted an HTTP-date or the literal `true` from the
+ *   pre-RFC draft, which strict clients reject.
+ * - `Sunset` uses an IMF-fixdate per RFC 8594.
  */
-export function mergeLinkHeader(existing: string | undefined, addition: string): string {
-  if (!existing) return addition;
-  if (!addition) return existing;
-  const seen = new Set(existing.split(/,\s*(?=<)/).map((s) => s.trim()));
-  const extra = addition
-    .split(/,\s*(?=<)/)
-    .map((s) => s.trim())
-    .filter((s) => s && !seen.has(s));
-  return extra.length ? `${existing}, ${extra.join(', ')}` : existing;
-}
-
 export function buildDeprecationHeaders(
-  input: DeprecationHeaderInput,
-  options: HeaderBuildOptions = {},
+  policy: HeaderPolicy,
+  options: BuildHeaderOptions = {},
 ): DeprecationHeaders {
-  const format = options.deprecationFormat ?? 'structured';
   const headers: DeprecationHeaders = {};
 
-  if (input.deprecatedAt !== undefined) {
-    headers[HEADER_NAMES.deprecation] = formatDeprecation(input.deprecatedAt, format);
+  if (policy.deprecatedAt === true) {
+    headers.Deprecation = toStructuredFieldDate(options.now ?? new Date());
+  } else if (policy.deprecatedAt !== undefined && policy.deprecatedAt !== false) {
+    headers.Deprecation = toStructuredFieldDate(policy.deprecatedAt);
   }
 
-  if (input.sunset !== undefined) {
-    const sunset = toDate(input.sunset, 'sunset date');
-    if (input.deprecatedAt !== undefined && input.deprecatedAt !== true) {
-      if (compareDates(sunset, input.deprecatedAt) < 0) {
-        throw new RangeError('Sunset date must not precede the deprecation date');
-      }
-    }
-    headers[HEADER_NAMES.sunset] = toHttpDate(sunset);
+  if (policy.sunsetAt !== undefined) {
+    headers.Sunset = toHttpDate(policy.sunsetAt);
   }
 
-  const links = collectLinks(input);
+  const links = collectLinks(policy).map(formatLink);
   if (links.length > 0) {
-    headers[HEADER_NAMES.link] = links.map(formatLink).join(', ');
+    headers.Link = links.join(', ');
   }
 
   return headers;
+}
+
+/**
+ * Apply computed headers through a framework-agnostic getter/setter pair,
+ * merging `Link` with any value already present on the response.
+ */
+export function applyDeprecationHeaders(
+  headers: DeprecationHeaders,
+  getHeader: (name: string) => string | string[] | undefined,
+  setHeader: (name: string, value: string) => void,
+): void {
+  if (headers.Deprecation) setHeader('Deprecation', headers.Deprecation);
+  if (headers.Sunset) setHeader('Sunset', headers.Sunset);
+  if (headers.Link) {
+    const additions = headers.Link.split(/,(?=\s*<)/).map((v) => v.trim());
+    const merged = mergeLinkHeader(getHeader('Link'), additions);
+    if (merged) setHeader('Link', merged);
+  }
 }
